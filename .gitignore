@@ -1,0 +1,9 @@
+# Cargoのビルド生成物。アプリケーションの Cargo.lock は追跡する。
+/target/
+
+# rustfmtのバックアップ
+*.rs.bk
+
+# Windows MSVCのデバッグシンボルとカバレッジ計測データ
+*.pdb
+*.profraw
