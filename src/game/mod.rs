@@ -1,3 +1,3 @@
 mod state;
 
-pub use state::{Game, GameResult, MoveOutcome, SameArticle};
+pub use state::{Game, GameMode, GameResult, MoveOutcome, SameArticle, Score};

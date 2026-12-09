@@ -1,6 +1,7 @@
 mod app;
 mod config;
 mod game;
+mod storage;
 mod ui;
 mod wikipedia;
 
@@ -17,7 +18,7 @@ use crossterm::{
     execute,
 };
 
-use crate::{app::App, config::Config, wikipedia::Wikipedia};
+use crate::{app::App, config::Config, storage::History, wikipedia::Wikipedia};
 
 /// 設定を読み込み、端末が復元されてからエラーを報告する。
 #[tokio::main]
@@ -39,8 +40,9 @@ async fn run() -> Result<(), Box<dyn Error>> {
     }
     let language = config.wikipedia.language;
     let timeout = config.http.timeout_seconds;
-    let wiki = Wikipedia::new(&language, Duration::from_secs(u64::from(timeout)))?;
-    let mut app = App::new(wiki, language, timeout);
+    let wiki = Wikipedia::new(&language, Duration::from_secs(u64::from(timeout)))?
+        .with_cache(config.cache.open(&language));
+    let mut app = App::new(wiki, language, timeout, History::open());
 
     let original_hook = panic::take_hook();
     panic::set_hook(Box::new(move |info| {

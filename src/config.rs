@@ -1,17 +1,56 @@
 use std::{
     env, fs, io,
     path::{Path, PathBuf},
+    time::Duration,
 };
 
 use serde::Deserialize;
 use thiserror::Error;
 
-/// Phase 1で起動時に読み込む設定。
+use crate::{storage::override_path, wikipedia::ArticleCache};
+
+/// 起動時に読み込む設定。
 #[derive(Default, Deserialize)]
 #[serde(default)]
 pub struct Config {
     pub wikipedia: WikipediaConfig,
     pub http: HttpConfig,
+    pub cache: CacheConfig,
+}
+
+/// 取得済みの記事をディスクから再利用する条件。
+#[derive(Deserialize)]
+#[serde(default)]
+pub struct CacheConfig {
+    pub enabled: bool,
+    pub ttl_seconds: u64,
+}
+
+impl Default for CacheConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            ttl_seconds: 86_400,
+        }
+    }
+}
+
+impl CacheConfig {
+    /// 記事IDが別の言語版と衝突しないよう、言語別のディレクトリを使う。
+    pub fn open(&self, language: &str) -> Option<ArticleCache> {
+        (self.enabled && self.ttl_seconds > 0)
+            .then(|| {
+                override_path("WIKI_RACE_CACHE_DIR")
+                    .or_else(|| dirs::cache_dir().map(|dir| dir.join("wiki-race-tui")))
+                    .map(|path| {
+                        ArticleCache::new(
+                            path.join(language),
+                            Duration::from_secs(self.ttl_seconds),
+                        )
+                    })
+            })
+            .flatten()
+    }
 }
 
 /// 記事を取得するWikipediaの言語。TUIの表示言語とは独立している。

@@ -1,6 +1,7 @@
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use reqwest::Url;
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::wikipedia::{Article, Page};
@@ -28,16 +29,50 @@ enum Clock {
 pub struct Game {
     pub current: Article,
     pub goal: Page,
+    start: Page,
+    mode: GameMode,
     route: Vec<String>,
     clock: Clock,
+    played_at: Option<SystemTime>,
 }
 
-/// リザルト画面に渡す確定済みの成績。Phase 1ではファイルに保存しない。
-pub struct GameResult {
+/// お題を選んだ方法。リトライでも元のモードを維持する。
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GameMode {
+    Custom,
+    Random,
+}
+
+impl GameMode {
+    /// 記録されたモードの日本語表示。
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Custom => "カスタム",
+            Self::Random => "ランダム",
+        }
+    }
+}
+
+/// クリア・中断時に確定する、履歴へ保存可能なプレイ成績。
+#[derive(Clone, Deserialize, Serialize)]
+pub struct Score {
+    pub start: String,
     pub goal: String,
-    pub route: Vec<String>,
+    pub turns: usize,
     pub elapsed: Duration,
+    pub route: Vec<String>,
+    pub played_at: String,
+    pub mode: GameMode,
+    pub language: String,
     pub cleared: bool,
+}
+
+/// 確定したスコアと、リトライおよび出典表示に必要な記事情報。
+pub struct GameResult {
+    pub score: Score,
+    pub start: Page,
+    pub goal: Page,
     pub source: Url,
 }
 
@@ -51,19 +86,23 @@ impl Game {
     }
 
     /// 検証済みの開始・目標記事から、開始画面の描画を待つゲームを作る。
-    pub fn new(current: Article, goal: Page) -> Self {
+    pub fn new(current: Article, goal: Page, mode: GameMode) -> Self {
         let route = vec![current.page.title.clone()];
         Self {
+            start: current.page.clone(),
             current,
             goal,
+            mode,
             route,
             clock: Clock::BeforeDisplay,
+            played_at: None,
         }
     }
 
     /// 開始記事を最初に描画できたときだけ計測を始める。
     pub fn start_clock(&mut self, now: Instant) {
         if matches!(self.clock, Clock::BeforeDisplay) {
+            self.played_at = Some(SystemTime::now());
             self.clock = Clock::Running {
                 since: now,
                 elapsed: Duration::ZERO,
@@ -95,7 +134,12 @@ impl Game {
 
     /// ヘッダーに表示する開始記事名。
     pub fn start_title(&self) -> &str {
-        &self.route[0]
+        &self.start.title
+    }
+
+    /// 開始記事から現在の記事までの経路を表示に使う。
+    pub fn route(&self) -> &[String] {
+        &self.route
     }
 
     /// 最初の記事は経路に含むが移動回数に含めない。
@@ -127,13 +171,22 @@ impl Game {
     }
 
     /// クリア・中断時刻を固定し、経路を結果に渡す。
-    pub fn finish(self, cleared: bool, now: Instant) -> GameResult {
-        let elapsed = self.elapsed_at(now);
-        GameResult {
-            goal: self.goal.title,
+    pub fn finish(self, cleared: bool, now: Instant, language: &str) -> GameResult {
+        let score = Score {
+            start: self.start.title.clone(),
+            goal: self.goal.title.clone(),
+            turns: self.turns(),
+            elapsed: self.elapsed_at(now),
             route: self.route,
-            elapsed,
+            played_at: httpdate::fmt_http_date(self.played_at.unwrap_or_else(SystemTime::now)),
+            mode: self.mode,
+            language: language.to_owned(),
             cleared,
+        };
+        GameResult {
+            score,
+            start: self.start,
+            goal: self.goal,
             source: self.current.source,
         }
     }
@@ -164,7 +217,7 @@ mod tests {
             id: 2,
             title: "東京都".to_owned(),
         };
-        let mut game = Game::new(first, goal);
+        let mut game = Game::new(first, goal, GameMode::Custom);
         let ready = Instant::now();
         let displayed = ready + Duration::from_secs(10);
         assert_eq!(game.elapsed_at(displayed), Duration::ZERO);
@@ -191,7 +244,9 @@ mod tests {
             MoveOutcome::Cleared
         ));
         assert_eq!(game.turns(), 3);
-        let finished = game.finish(true, displayed + Duration::from_secs(7));
+        let finished = game
+            .finish(true, displayed + Duration::from_secs(7), "ja")
+            .score;
         assert_eq!(finished.elapsed, Duration::from_secs(7));
         assert_eq!(finished.route, ["東京", "途中", "東京", "目標の新しい名前"]);
         assert!(finished.cleared);

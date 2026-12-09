@@ -1,4 +1,4 @@
-use crate::app::{App, Field};
+use crate::app::{App, Field, MENU_ITEMS};
 use ratatui::{
     Frame,
     layout::{Constraint, Layout, Rect},
@@ -6,13 +6,13 @@ use ratatui::{
     widgets::{Block, List, ListState, Paragraph, Wrap},
 };
 
-/// Phase 1で選択可能な項目だけをメインメニューに表示する。
+/// メインメニューと、ランダムゲームの読み込み状況を表示する。
 pub fn draw_menu(frame: &mut Frame<'_>, area: Rect, app: &App) {
     let [title, list, settings, footer] = Layout::vertical([
         Constraint::Length(3),
-        Constraint::Length(4),
-        Constraint::Min(3),
-        Constraint::Length(1),
+        Constraint::Length(6),
+        Constraint::Min(0),
+        Constraint::Length(3),
     ])
     .areas(area);
     frame.render_widget(
@@ -24,7 +24,7 @@ pub fn draw_menu(frame: &mut Frame<'_>, area: Rect, app: &App) {
     );
     let mut selected = ListState::default().with_selected(Some(app.menu_choice));
     frame.render_stateful_widget(
-        List::new(["カスタムゲーム", "終了"])
+        List::new(MENU_ITEMS.iter().map(|item| item.label()))
             .block(Block::bordered().title("メインメニュー"))
             .highlight_symbol("> ")
             .highlight_style(Style::new().cyan().bold()),
@@ -38,9 +38,13 @@ pub fn draw_menu(frame: &mut Frame<'_>, area: Rect, app: &App) {
         )).wrap(Wrap { trim: false }),
         settings,
     );
-    frame.render_widget(
-        Paragraph::new("j/k: 選択  Enter: 決定  ?: ヘルプ").dim(),
+    super::draw_footer(
+        frame,
         footer,
+        "j/k: 選択  Enter: 決定  ?: ヘルプ",
+        app.loading()
+            .then_some("ランダム記事を取得中… Escでキャンセル"),
+        app.error.as_deref(),
     );
 }
 

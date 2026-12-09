@@ -1,3 +1,5 @@
+mod body;
+
 use std::time::{Duration, Instant};
 
 use ratatui::{
@@ -13,6 +15,8 @@ use crate::{
     game::Game,
 };
 
+pub use body::BodyLayout;
+
 /// 記事とリンクを60:40で並べ、経過時間・選択状態・通信状態を表示する。
 pub fn draw(
     frame: &mut Frame<'_>,
@@ -23,9 +27,10 @@ pub fn draw(
     error: Option<&str>,
     show_cursor: bool,
 ) {
-    let [header, main, footer] = Layout::vertical([
+    let [header, main, route, footer] = Layout::vertical([
         Constraint::Length(4),
         Constraint::Min(0),
+        Constraint::Length(if area.height < 14 { 1 } else { 3 }),
         Constraint::Length(3),
     ])
     .areas(area);
@@ -50,35 +55,13 @@ pub fn draw(
     let body_block = pane(game.current.page.title.as_str(), view.focus == Pane::Body);
     let inner = body_block.inner(body);
     frame.render_widget(body_block, body);
-    let body_lines: Vec<_> = game
-        .current
-        .body
-        .iter()
-        .map(|line| {
-            let spans: Vec<_> = line
-                .spans
-                .iter()
-                .map(|span| {
-                    let text = Span::raw(span.text.as_str());
-                    if span.link {
-                        text.cyan().underlined()
-                    } else {
-                        text
-                    }
-                })
-                .collect();
-            let text = Line::from(spans);
-            if line.heading {
-                text.yellow().bold()
-            } else {
-                text
-            }
-        })
-        .collect();
-    let paragraph = Paragraph::new(body_lines).wrap(Wrap { trim: false });
-    super::draw_scrolled(frame, inner, paragraph, &mut view.body);
-
+    let visible = view
+        .body_layout
+        .draw(frame, inner, &game.current, &mut view.body);
+    view.search
+        .set_visible(&game.current.links, visible, &mut view.links);
     draw_links(frame, links, &game.current.links, view, show_cursor);
+    draw_route(frame, route, game.route());
     let controls = if view.search.input().is_some() {
         "Enter: 検索確定  Esc: 取消"
     } else {
@@ -93,6 +76,38 @@ pub fn draw(
     );
 }
 
+/// 最新の移動が狭い端末でも確認できるよう、経路の末尾を右から詰める。
+fn draw_route(frame: &mut Frame<'_>, area: Rect, route: &[String]) {
+    use unicode_segmentation::UnicodeSegmentation;
+    use unicode_width::UnicodeWidthStr;
+
+    let path = route.join(" → ");
+    let (inner, prefix) = if area.height >= 3 {
+        let block = Block::bordered().title("移動履歴");
+        let inner = block.inner(area);
+        frame.render_widget(block, area);
+        (inner, "")
+    } else {
+        (area, "移動履歴: ")
+    };
+    let width = usize::from(inner.width).saturating_sub(prefix.width());
+    let tail = if path.width() > width {
+        let mut remaining = width.saturating_sub(1);
+        let mut start = path.len();
+        for (index, text) in path.grapheme_indices(true).rev() {
+            let Some(next) = remaining.checked_sub(text.width()) else {
+                break;
+            };
+            start = index;
+            remaining = next;
+        }
+        format!("…{}", &path[start..])
+    } else {
+        path
+    };
+    frame.render_widget(Paragraph::new(format!("{prefix}{tail}")), inner);
+}
+
 /// 検索入力と絞り込んだリンクを、右ペインだけに表示する。
 fn draw_links(
     frame: &mut Frame<'_>,
@@ -101,9 +116,9 @@ fn draw_links(
     view: &mut GameView,
     show_cursor: bool,
 ) {
-    let count = view.search.count(titles.len());
+    let count = view.search.count();
     let title = if view.search.is_filtered() {
-        format!("リンク ({count}/{})", titles.len())
+        format!("リンク ({count}/{})", view.search.visible_count())
     } else {
         format!("リンク ({count})")
     };
@@ -126,7 +141,7 @@ fn draw_links(
         let message = if view.search.is_filtered() {
             "一致するリンクなし"
         } else {
-            "移動先なし"
+            "表示範囲にリンクなし"
         };
         frame.render_widget(Paragraph::new(message).wrap(Wrap { trim: false }), list);
     } else {

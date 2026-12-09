@@ -2,6 +2,8 @@ mod game;
 mod menu;
 mod result;
 
+pub use game::BodyLayout;
+
 use ratatui::{
     Frame,
     layout::{Constraint, Layout, Rect},
@@ -41,7 +43,17 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App) -> bool {
                 app.dialog.is_none(),
             );
         }
-        Screen::Result(result) => result::draw(frame, area, result, &mut app.result_scroll),
+        Screen::Result(result) => result::draw(
+            frame,
+            area,
+            &result.score,
+            &mut app.detail_scroll,
+            loading,
+            app.error.as_deref(),
+        ),
+        Screen::History(scores) => {
+            result::draw_history(frame, area, scores, &mut app.detail_scroll)
+        }
     }
 
     if let Some(dialog) = app.dialog {
@@ -118,9 +130,10 @@ fn draw_dialog(frame: &mut Frame<'_>, area: Rect, app: &App, dialog: Dialog) {
                 "h/l または Tab：本文・リンクの切り替え\n",
                 "gg / G：先頭 / 末尾\n",
                 "Ctrl+d / Ctrl+u：半ページ下 / 上\n",
-                "/：右ペインで記事内リンクを絞り込む\n",
+                "/：本文の表示範囲にあるリンクを絞り込む\n",
                 "Enter：選択・記事移動\n",
                 "Esc：戻る・入力や通信のキャンセル\n",
+                "r：リザルトから同じお題をリトライ\n",
                 "s：記事の出典とライセンス\n",
                 "q：終了・中断の確認\n",
                 "? / F1：ヘルプ　Esc：閉じる",

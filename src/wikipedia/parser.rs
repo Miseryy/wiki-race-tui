@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use percent_encoding::percent_decode_str;
 use scraper::{ElementRef, Html, Node};
@@ -9,7 +9,7 @@ use super::article::{BodyLine, BodySpan};
 pub fn parse(html: &str, targets: &HashMap<String, u64>) -> (Vec<BodyLine>, Vec<String>) {
     let document = Html::parse_fragment(html);
     let mut body = BodyBuilder::default();
-    body.visit(document.root_element(), targets, false);
+    body.visit(document.root_element(), targets, None);
     body.finish_line();
     body.lines.truncate(
         body.lines
@@ -26,13 +26,18 @@ struct BodyBuilder {
     lines: Vec<BodyLine>,
     current: BodyLine,
     pending_space: bool,
-    seen: HashSet<u64>,
+    seen: HashMap<u64, usize>,
     links: Vec<String>,
 }
 
 impl BodyBuilder {
     /// 非表示要素を飛ばし、子要素の文章と有効なリンクをソース順に処理する。
-    fn visit(&mut self, element: ElementRef<'_>, targets: &HashMap<String, u64>, in_link: bool) {
+    fn visit(
+        &mut self,
+        element: ElementRef<'_>,
+        targets: &HashMap<String, u64>,
+        in_link: Option<usize>,
+    ) {
         let tag = element.value().name();
         if matches!(
             tag,
@@ -77,28 +82,31 @@ impl BodyBuilder {
             self.current.heading = true;
         }
         if tag == "li" {
-            self.push_text("• ", false);
+            self.push_text("• ", None);
         }
         if matches!(tag, "td" | "th") && !self.current.spans.is_empty() {
-            self.push_text(" │ ", false);
+            self.push_text(" │ ", None);
         }
 
         let link = (tag == "a")
             .then(|| element.attr("href").and_then(wiki_title))
             .flatten()
             .and_then(|title| targets.get(&title).map(|id| (title, *id)));
-        let link_text = in_link || link.is_some();
-        if let Some((title, id)) = link
-            && self.seen.insert(id)
-        {
-            self.links.push(title);
-        }
+        let link = link
+            .map(|(title, id)| {
+                *self.seen.entry(id).or_insert_with(|| {
+                    let index = self.links.len();
+                    self.links.push(title);
+                    index
+                })
+            })
+            .or(in_link);
         for child in element.children() {
             match child.value() {
-                Node::Text(text) => self.push_text(text, link_text),
+                Node::Text(text) => self.push_text(text, link),
                 Node::Element(_) => {
                     if let Some(child) = ElementRef::wrap(child) {
-                        self.visit(child, targets, link_text);
+                        self.visit(child, targets, link);
                     }
                 }
                 _ => {}
@@ -113,7 +121,7 @@ impl BodyBuilder {
     }
 
     /// インライン要素をまたぐ空白を畳み、端末制御文字を本文から除く。
-    fn push_text(&mut self, text: &str, link: bool) {
+    fn push_text(&mut self, text: &str, link: Option<usize>) {
         let mut output = String::new();
         for ch in text.chars() {
             if ch.is_whitespace() {

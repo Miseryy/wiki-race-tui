@@ -7,6 +7,7 @@ use tokio::{
 };
 
 use super::*;
+use crate::storage::tests::TestDirectory;
 
 /// HTTP応答と、レスポンスを返す前に照合するクエリパラメータ。
 struct Reply {
@@ -40,6 +41,8 @@ async fn mock(replies: Vec<Reply>) -> Result<(Wikipedia, JoinHandle<()>), Box<dy
         http,
         endpoint,
         retry_at: Arc::default(),
+        cache: None,
+        cache_warning: Arc::default(),
     };
     let server = tokio::spawn(async move {
         for reply in replies {
@@ -130,7 +133,7 @@ async fn article_links_are_paginated_and_checked_against_the_visible_html()
             .body
             .iter()
             .flat_map(|line| &line.spans)
-            .any(|span| span.link && span.text.contains("目標への別名"))
+            .any(|span| span.link == Some(0) && span.text.contains("目標への別名"))
     );
     assert!(
         article
@@ -177,5 +180,61 @@ async fn api_error_payload_is_reported() -> Result<(), Box<dyn Error>> {
         Err(WikipediaError::Api(code)) if code == "missingtitle"
     ));
     server.await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn random_endpoints_skip_short_articles_disambiguation_and_duplicate_ids()
+-> Result<(), Box<dyn Error>> {
+    let (wiki, server) = mock(vec![
+        Reply::json(
+            &[("generator", "random"), ("grnnamespace", "0"), ("grnminsize", "4096"), ("ppprop", "disambiguation")],
+            r#"{"query":{"pages":[
+                {"pageid":1,"ns":0,"title":"短い記事","length":90},
+                {"pageid":2,"ns":0,"title":"曖昧さ回避","length":6000,"pageprops":{"disambiguation":""}},
+                {"pageid":3,"ns":0,"title":"開始","length":9000}
+            ]}}"#,
+        ),
+        Reply::json(
+            &[("generator", "random"), ("grnfilterredir", "nonredirects")],
+            r#"{"query":{"pages":[
+                {"pageid":3,"ns":0,"title":"開始","length":9000},
+                {"pageid":4,"ns":0,"title":"目標","length":5500}
+            ]}}"#,
+        ),
+    ]).await?;
+    let (start, goal) = wiki.random_endpoints().await?;
+    assert_eq!((start.id, goal.id), (3, 4));
+    server.await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn cached_article_is_reused_and_expired_entries_are_ignored() -> Result<(), Box<dyn Error>> {
+    let temporary = TestDirectory::new()?;
+    let cache = ArticleCache::new(temporary.0.join("ja"), Duration::from_secs(60));
+    let (wiki, server) = mock(vec![
+        Reply::json(
+            &[("action", "parse"), ("pageid", "5")],
+            r#"{"parse":{"pageid":5,"title":"開始","revid":19,"text":"<p>本文</p>"}}"#,
+        ),
+        Reply::json(&[("generator", "links")], r#"{"query":{}}"#),
+    ])
+    .await?;
+    let wiki = wiki.with_cache(Some(cache));
+    let page = Page {
+        id: 5,
+        title: "開始".into(),
+    };
+    assert_eq!(
+        wiki.article(page.clone()).await?.source.query(),
+        Some("oldid=19")
+    );
+    server.await?;
+    assert_eq!(wiki.article(page).await?.body[0].spans[0].text, "本文");
+    let expired = ArticleCache::new(temporary.0.join("ja"), Duration::ZERO);
+    assert!(expired.read(5)?.is_none());
+    let other_language = ArticleCache::new(temporary.0.join("en"), Duration::from_secs(60));
+    assert!(other_language.read(5)?.is_none());
     Ok(())
 }

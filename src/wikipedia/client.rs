@@ -1,6 +1,6 @@
 use std::{
     collections::{HashMap, HashSet},
-    sync::Arc,
+    sync::{Arc, Mutex as SyncMutex, PoisonError},
     time::{Duration, Instant, SystemTime},
 };
 
@@ -9,7 +9,7 @@ use serde::{Deserialize, de::DeserializeOwned};
 use thiserror::Error;
 use tokio::sync::Mutex;
 
-use super::{Article, Page, parser};
+use super::{Article, ArticleCache, Page, parser};
 
 #[cfg(test)]
 mod tests;
@@ -17,12 +17,19 @@ mod tests;
 /// Retry-Afterを返さない負荷制限でも、すぐに同じリクエストを送り直さない。
 const DEFAULT_RETRY_DELAY: Duration = Duration::from_secs(5);
 
-/// 一つの言語版を対象とするMediaWikiクライアント。接続と負荷制限を共有する。
+/// 短い記事を外すための目安。単位はMediaWikiの本文バイト数。
+const MIN_RANDOM_ARTICLE_LENGTH: u64 = 4_096;
+/// 候補が不足しても記事選定だけでリクエストを繰り返しすぎない。
+const RANDOM_ATTEMPTS: usize = 3;
+
+/// 一つの言語版を対象とするMediaWikiクライアント。接続・負荷制限・キャッシュを共有する。
 #[derive(Clone)]
 pub struct Wikipedia {
     http: Client,
     endpoint: Url,
     retry_at: Arc<Mutex<Option<Instant>>>,
+    cache: Option<ArticleCache>,
+    cache_warning: Arc<SyncMutex<Option<String>>>,
 }
 
 /// Wikipediaから記事を安全に表示できなかった理由。
@@ -42,6 +49,8 @@ pub enum WikipediaError {
     InvalidResponse,
     #[error("記事「{0}」が見つかりません。移動できるのはWikipediaの標準名前空間の記事のみです")]
     NoArticle(String),
+    #[error("ランダムゲームに適した記事を2件選べませんでした。再度お試しください")]
+    RandomSelection,
 }
 
 impl Wikipedia {
@@ -62,7 +71,76 @@ impl Wikipedia {
             http,
             endpoint,
             retry_at: Arc::default(),
+            cache: None,
+            cache_warning: Arc::default(),
         })
+    }
+
+    /// 設定で有効な場合だけ、同じ言語版のディスクキャッシュを使う。
+    pub fn with_cache(mut self, cache: Option<ArticleCache>) -> Self {
+        self.cache = cache;
+        self
+    }
+
+    /// ゲームを続けられるキャッシュエラーもUIに伝える。
+    pub fn take_cache_warning(&self) -> Option<String> {
+        self.cache_warning
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+    }
+
+    /// キャッシュエラーは通信へのフォールバック後も確認できるようにする。
+    fn warn_cache(&self, error: impl std::fmt::Display) {
+        *self
+            .cache_warning
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) =
+            Some(format!("記事キャッシュを利用できません: {error}"));
+    }
+
+    /// 記事長とページ属性を見て、異なる標準名前空間の記事を2件選ぶ。
+    pub async fn random_endpoints(&self) -> Result<(Page, Page), WikipediaError> {
+        let mut start: Option<Page> = None;
+        let min_length = MIN_RANDOM_ARTICLE_LENGTH.to_string();
+        for _ in 0..RANDOM_ATTEMPTS {
+            let response: QueryResponse = self
+                .get(&[
+                    ("action", "query"),
+                    ("generator", "random"),
+                    ("grnnamespace", "0"),
+                    ("grnfilterredir", "nonredirects"),
+                    ("grnminsize", &min_length),
+                    ("grnlimit", "5"),
+                    ("prop", "info|pageprops"),
+                    ("ppprop", "disambiguation"),
+                ])
+                .await?;
+            for candidate in response.query.pages {
+                if candidate.length.unwrap_or_default() < MIN_RANDOM_ARTICLE_LENGTH
+                    || candidate.pageprops.contains_key("disambiguation")
+                {
+                    continue;
+                }
+                let Some(id) = candidate.article_id() else {
+                    continue;
+                };
+                let page = Page {
+                    id,
+                    title: candidate.title,
+                };
+                match start {
+                    Some(first) if first.id != id => return Ok((first, page)),
+                    Some(_) => {}
+                    None => {
+                        start = Some(page);
+                        // 一つの応答内の候補順は固定なので、目標記事は別の抽選で選ぶ。
+                        break;
+                    }
+                }
+            }
+        }
+        Err(WikipediaError::RandomSelection)
     }
 
     /// 記事名を正規化し、存在する標準名前空間の記事へリダイレクトを解決する。
@@ -92,8 +170,43 @@ impl Wikipedia {
             .ok_or_else(|| WikipediaError::NoArticle(title.to_owned()))
     }
 
-    /// 記事本文・リンクと、帰属表示に使う本文の版指定URLを取得する。
+    /// 期限内のキャッシュを優先し、破損したキャッシュは保存し直さずに通信する。
     pub async fn article(&self, page: Page) -> Result<Article, WikipediaError> {
+        let Some(cache) = self.cache.clone() else {
+            return self.fetch_article(page).await;
+        };
+        let id = page.id;
+        let reader = cache.clone();
+        let writable = match tokio::task::spawn_blocking(move || reader.read(id)).await {
+            Ok(Ok(Some(article))) => return Ok(article),
+            Ok(Ok(None)) => true,
+            Ok(Err(error)) => {
+                self.warn_cache(error);
+                false
+            }
+            Err(error) => {
+                self.warn_cache(error);
+                false
+            }
+        };
+        let article = self.fetch_article(page).await?;
+        if !writable {
+            return Ok(article);
+        }
+        let (article, saved) = tokio::task::spawn_blocking(move || {
+            let saved = cache.write(&article);
+            (article, saved)
+        })
+        .await
+        .map_err(|_| WikipediaError::InvalidResponse)?;
+        if let Err(error) = saved {
+            self.warn_cache(error);
+        }
+        Ok(article)
+    }
+
+    /// 記事本文・リンクと、帰属表示に使う本文の版指定URLを取得する。
+    async fn fetch_article(&self, page: Page) -> Result<Article, WikipediaError> {
         let page_id = page.id.to_string();
         let response: ParseResponse = self
             .get(&[
@@ -354,6 +467,9 @@ struct QueriedPage {
     missing: bool,
     #[serde(default)]
     redirect: bool,
+    length: Option<u64>,
+    #[serde(default)]
+    pageprops: HashMap<String, serde_json::Value>,
 }
 
 impl QueriedPage {

@@ -17,9 +17,10 @@ use tokio::{
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::{
-    game::{Game, GameResult, MoveOutcome, SameArticle},
+    game::{Game, GameMode, GameResult, MoveOutcome, SameArticle, Score},
+    storage::History,
     ui,
-    wikipedia::{Article, Wikipedia, WikipediaError},
+    wikipedia::{Article, Page, Wikipedia, WikipediaError},
 };
 use link_search::LinkSearch;
 
@@ -29,6 +30,35 @@ pub enum Screen {
     Setup,
     Playing(Game),
     Result(GameResult),
+    History(Vec<Score>),
+}
+
+/// 同じ順番でメインメニューの描画と決定を行う。
+pub const MENU_ITEMS: [MenuItem; 4] = [
+    MenuItem::Random,
+    MenuItem::Custom,
+    MenuItem::History,
+    MenuItem::Quit,
+];
+
+/// メインメニューから選べる操作。
+pub enum MenuItem {
+    Random,
+    Custom,
+    History,
+    Quit,
+}
+
+impl MenuItem {
+    /// 各操作の日本語表示。
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Random => "ランダムゲーム",
+            Self::Custom => "カスタムゲーム",
+            Self::History => "プレイ履歴",
+            Self::Quit => "終了",
+        }
+    }
 }
 
 /// 一度に一つだけ表示するダイアログ。
@@ -88,6 +118,7 @@ pub struct Scroll {
 pub struct GameView {
     pub focus: Pane,
     pub body: Scroll,
+    pub body_layout: ui::BodyLayout,
     pub links: ListState,
     pub link_height: u16,
     pub search: LinkSearch,
@@ -98,7 +129,8 @@ impl Default for GameView {
         Self {
             focus: Pane::Links,
             body: Scroll::default(),
-            links: ListState::default().with_selected(Some(0)),
+            body_layout: ui::BodyLayout::default(),
+            links: ListState::default(),
             link_height: 0,
             search: LinkSearch::default(),
         }
@@ -129,12 +161,13 @@ pub struct App {
     pub dialog: Option<Dialog>,
     pub setup: Setup,
     pub view: GameView,
-    pub result_scroll: Scroll,
+    pub detail_scroll: Scroll,
     pub language: String,
     pub timeout_seconds: u32,
     pub error: Option<String>,
     pub menu_choice: usize,
     wiki: Wikipedia,
+    history: History,
     load: Option<LoadTask>,
     quit: bool,
     waiting_for_g: bool,
@@ -142,18 +175,19 @@ pub struct App {
 
 impl App {
     /// 初回はメインメニューを表示する。Wikipediaクライアントの言語は起動時に確定する。
-    pub fn new(wiki: Wikipedia, language: String, timeout_seconds: u32) -> Self {
+    pub fn new(wiki: Wikipedia, language: String, timeout_seconds: u32, history: History) -> Self {
         Self {
             screen: Screen::Menu,
             dialog: None,
             setup: Setup::default(),
             view: GameView::default(),
-            result_scroll: Scroll::default(),
+            detail_scroll: Scroll::default(),
             language,
             timeout_seconds,
             error: None,
-            menu_choice: 0,
+            menu_choice: 1,
             wiki,
+            history,
             load: None,
             quit: false,
             waiting_for_g: false,
@@ -261,17 +295,57 @@ impl App {
             Screen::Setup => self.handle_setup(key),
             Screen::Playing(_) => self.handle_game(key, now),
             Screen::Result(_) => self.handle_result(key),
+            Screen::History(_) => self.handle_history(key),
         }
     }
 
     /// メインメニューの日本語項目を選択する。
     fn handle_menu(&mut self, code: KeyCode) {
+        if self.loading() {
+            match code {
+                KeyCode::Esc => self.cancel_load(),
+                KeyCode::Char('q') => self.request_quit(),
+                _ => {}
+            }
+            return;
+        }
         match code {
-            KeyCode::Char('j') | KeyCode::Down => self.menu_choice = 1,
-            KeyCode::Char('k') | KeyCode::Up => self.menu_choice = 0,
-            KeyCode::Enter if self.menu_choice == 0 => self.screen = Screen::Setup,
-            KeyCode::Char('q') | KeyCode::Enter => self.request_quit(),
+            KeyCode::Char('j') | KeyCode::Down => {
+                self.menu_choice = (self.menu_choice + 1).min(MENU_ITEMS.len() - 1);
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                self.menu_choice = self.menu_choice.saturating_sub(1);
+            }
+            KeyCode::Enter => match MENU_ITEMS[self.menu_choice] {
+                MenuItem::Random => self.start_random_game(),
+                MenuItem::Custom => {
+                    self.error = None;
+                    self.screen = Screen::Setup;
+                }
+                MenuItem::History => self.open_history(),
+                MenuItem::Quit => self.request_quit(),
+            },
+            KeyCode::Char('q') => self.request_quit(),
             _ => {}
+        }
+    }
+
+    /// 保存済みのスコアだけを表示し、読み取りエラーと空の履歴を区別する。
+    fn open_history(&mut self) {
+        self.error = None;
+        self.detail_scroll = Scroll::default();
+        match self.history.read() {
+            Ok(scores) => self.screen = Screen::History(scores),
+            Err(error) => self.error = Some(format!("プレイ履歴を読み込めません: {error}")),
+        }
+    }
+
+    /// 履歴は上下に閲覧し、Escでメニューへ戻る。
+    fn handle_history(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Esc => self.back_to_menu(),
+            KeyCode::Char('q') => self.request_quit(),
+            _ => self.scroll_details(key),
         }
     }
 
@@ -333,7 +407,7 @@ impl App {
         if let Screen::Playing(game) = &self.screen {
             let links = &game.current.links;
             self.view.search.refresh(links);
-            let first = (self.view.search.count(links.len()) > 0).then_some(0);
+            let first = (self.view.search.count() > 0).then_some(0);
             self.view.links = ListState::default().with_selected(first);
         }
     }
@@ -343,13 +417,7 @@ impl App {
         if let Some(motion) = motion(key, &mut self.waiting_for_g) {
             if self.view.focus == Pane::Body {
                 scroll(&mut self.view.body, motion);
-            } else if let Screen::Playing(game) = &self.screen
-                && let Some(last) = self
-                    .view
-                    .search
-                    .count(game.current.links.len())
-                    .checked_sub(1)
-            {
+            } else if let Some(last) = self.view.search.count().checked_sub(1) {
                 let index = self.view.links.selected().unwrap_or(0);
                 self.view
                     .links
@@ -362,7 +430,7 @@ impl App {
             KeyCode::Char('s') => self.open_dialog(Dialog::Source),
             KeyCode::Char('/') => {
                 self.view.focus = Pane::Links;
-                self.view.search.begin(self.view.links);
+                self.view.search.begin(&self.view.links);
             }
             KeyCode::Char('h') | KeyCode::Left => self.view.focus = Pane::Body,
             KeyCode::Char('l') | KeyCode::Right => self.view.focus = Pane::Links,
@@ -385,21 +453,30 @@ impl App {
         }
     }
 
-    /// リザルトでは経路をスクロールでき、Enterでメインメニューに戻る。
+    /// リザルトから元と同じお題を再開するか、メニューに戻る。
     fn handle_result(&mut self, key: KeyEvent) {
         match key.code {
-            KeyCode::Enter | KeyCode::Esc => {
-                self.screen = Screen::Menu;
-                self.waiting_for_g = false;
-            }
+            KeyCode::Esc if self.loading() => self.cancel_load(),
+            KeyCode::Enter | KeyCode::Esc if !self.loading() => self.back_to_menu(),
+            KeyCode::Char('r') if !self.loading() => self.retry_game(),
             KeyCode::Char('q') => self.request_quit(),
             KeyCode::Char('s') => self.open_dialog(Dialog::Source),
-            _ => {
-                if let Some(motion) = motion(key, &mut self.waiting_for_g) {
-                    scroll(&mut self.result_scroll, motion);
-                }
-            }
+            _ => self.scroll_details(key),
         }
+    }
+
+    /// 経路と履歴の閲覧で同じ縦移動キーを使う。
+    fn scroll_details(&mut self, key: KeyEvent) {
+        if let Some(motion) = motion(key, &mut self.waiting_for_g) {
+            scroll(&mut self.detail_scroll, motion);
+        }
+    }
+
+    /// 前の画面のエラーやキー入力をメニューに持ち込まない。
+    fn back_to_menu(&mut self) {
+        self.screen = Screen::Menu;
+        self.waiting_for_g = false;
+        self.error = None;
     }
 
     /// ダイアログをまたいだgの二連打を認識しない。
@@ -427,7 +504,7 @@ impl App {
         } else if matches!(&self.screen, Screen::Playing(game) if game.has_started()) {
             self.finish_game(false, now);
         } else {
-            self.screen = Screen::Setup;
+            self.back_to_menu();
         }
     }
 
@@ -444,9 +521,31 @@ impl App {
         self.load = Some(tokio::spawn(async move {
             let start = wiki.resolve(&start).await?;
             let goal = wiki.resolve(&goal).await?;
-            Game::check_endpoints(&start, &goal)?;
-            let article = wiki.article(start).await?;
-            Ok(Loaded::Started(Game::new(article, goal)))
+            load_game(&wiki, start, goal, GameMode::Custom).await
+        }));
+    }
+
+    /// ランダムな記事選定も、記事取得と同じキャンセル可能なタスクで実行する。
+    fn start_random_game(&mut self) {
+        let wiki = self.wiki.clone();
+        self.error = None;
+        self.load = Some(tokio::spawn(async move {
+            let (start, goal) = wiki.random_endpoints().await?;
+            load_game(&wiki, start, goal, GameMode::Random).await
+        }));
+    }
+
+    /// リトライは記事IDと元のモードを引き継ぎ、ターンとタイマーを新しくする。
+    fn retry_game(&mut self) {
+        let Screen::Result(result) = &self.screen else {
+            return;
+        };
+        let (start, goal) = (result.start.clone(), result.goal.clone());
+        let mode = result.score.mode;
+        let wiki = self.wiki.clone();
+        self.error = None;
+        self.load = Some(tokio::spawn(async move {
+            load_game(&wiki, start, goal, mode).await
         }));
     }
 
@@ -483,6 +582,7 @@ impl App {
     fn cancel_load(&mut self) {
         if let Some(load) = self.load.take() {
             load.abort();
+            self.wiki.take_cache_warning();
         }
     }
 
@@ -518,18 +618,48 @@ impl App {
         if let Screen::Playing(game) = &mut self.screen {
             game.resume_clock(now);
         }
+        if let Some(warning) = self.wiki.take_cache_warning() {
+            self.report_error(warning);
+        }
     }
 
     /// クリア・中断の瞬間に経過時間を確定する。
     fn finish_game(&mut self, cleared: bool, now: Instant) {
         if let Screen::Playing(game) = std::mem::replace(&mut self.screen, Screen::Menu) {
-            self.screen = Screen::Result(game.finish(cleared, now));
+            let result = game.finish(cleared, now, &self.language);
+            self.error = None;
+            if let Err(error) = self.history.append(&result.score) {
+                self.report_error(format!("プレイ結果を保存できません: {error}"));
+            }
+            self.screen = Screen::Result(result);
             self.view.search = LinkSearch::default();
             self.dialog = None;
-            self.result_scroll = Scroll::default();
+            self.detail_scroll = Scroll::default();
             self.waiting_for_g = false;
         }
     }
+
+    /// キャッシュと履歴のエラーが同時に起きても、片方を隠さない。
+    fn report_error(&mut self, message: String) {
+        if let Some(error) = &mut self.error {
+            error.push('\n');
+            error.push_str(&message);
+        } else {
+            self.error = Some(message);
+        }
+    }
+}
+
+/// 記事の選定方法にかかわらず、同じ条件で新しいプレイを開始する。
+async fn load_game(
+    wiki: &Wikipedia,
+    start: Page,
+    goal: Page,
+    mode: GameMode,
+) -> Result<Loaded, LoadError> {
+    Game::check_endpoints(&start, &goal)?;
+    let article = wiki.article(start).await?;
+    Ok(Loaded::Started(Game::new(article, goal, mode)))
 }
 
 /// 文字入力では、結合文字を含む末尾の一文字をまとめて削除できるようにする。
@@ -623,7 +753,8 @@ fn motion(key: KeyEvent, waiting_for_g: &mut bool) -> Option<Motion> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::wikipedia::Page;
+    use crate::wikipedia::{BodyLine, BodySpan};
+    use ratatui::{Terminal, backend::TestBackend};
 
     /// タイマーの検証に必要な記事だけ用意する。
     fn article(id: u64, title: &str) -> Result<Article, Box<dyn std::error::Error>> {
@@ -641,15 +772,19 @@ mod tests {
     /// 開始記事の初回描画を終えて、移動を受け付ける状態を作る。
     fn playing_app(start: Instant) -> Result<App, Box<dyn std::error::Error>> {
         let wiki = Wikipedia::new("ja", Duration::from_secs(5))?;
-        let mut app = App::new(wiki, "ja".to_owned(), 5);
+        let mut app = App::new(wiki, "ja".to_owned(), 5, History::default());
         let mut game = Game::new(
             article(1, "東京")?,
             Page {
                 id: 2,
                 title: "東京都".to_owned(),
             },
+            GameMode::Custom,
         );
         game.start_clock(start);
+        app.view
+            .search
+            .set_visible(&game.current.links, vec![0], &mut app.view.links);
         app.screen = Screen::Playing(game);
         app.view.link_height = 10;
         Ok(app)
@@ -666,6 +801,9 @@ mod tests {
         game.current.links = ["東京", "JR東日本", "jr西日本", "東京都"]
             .map(str::to_owned)
             .to_vec();
+        app.view
+            .search
+            .set_visible(&game.current.links, vec![0, 1, 2], &mut app.view.links);
         app.view.focus = Pane::Body;
 
         app.handle_key(KeyCode::Char('/').into(), start);
@@ -677,7 +815,7 @@ mod tests {
         let Screen::Playing(game) = &app.screen else {
             panic!("検索で記事を移動しないこと");
         };
-        assert_eq!(app.view.search.count(game.current.links.len()), 2);
+        assert_eq!(app.view.search.count(), 2);
         assert_eq!(
             app.view.search.link_at(&game.current.links, 0),
             Some("JR東日本")
@@ -712,6 +850,9 @@ mod tests {
             panic!("プレイ画面で検索できること");
         };
         game.current.links = ["東京", "東京都", "京都"].map(str::to_owned).to_vec();
+        app.view
+            .search
+            .set_visible(&game.current.links, vec![0, 1, 2], &mut app.view.links);
 
         app.handle_key(KeyCode::Char('/').into(), start);
         app.handle_event(Event::Paste("東京".to_owned()));
@@ -726,12 +867,64 @@ mod tests {
 
         app.handle_key(KeyCode::Esc.into(), start);
         assert_eq!(app.view.search.input(), None);
-        assert_eq!(app.view.search.count(3), 2);
+        assert_eq!(app.view.search.count(), 2);
         assert_eq!(app.view.links.selected(), Some(1));
 
         app.handle_load(Ok(Ok(Loaded::Moved(article(3, "途中の記事")?))), start);
         assert!(!app.view.search.is_filtered());
+        assert_eq!(app.view.links.selected(), None);
+        Ok(())
+    }
+
+    #[test]
+    fn wrapped_viewport_limits_link_search_and_navigation() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let now = Instant::now();
+        let mut app = playing_app(now)?;
+        let Screen::Playing(game) = &mut app.screen else {
+            panic!("プレイ画面で本文を描画できること");
+        };
+        game.current.links = ["最初", "後半"].map(str::to_owned).to_vec();
+        game.current.body = ["界".repeat(22), "後半".to_owned()]
+            .into_iter()
+            .enumerate()
+            .map(|(index, text)| BodyLine {
+                spans: vec![BodySpan {
+                    text,
+                    link: Some(index),
+                }],
+                ..BodyLine::default()
+            })
+            .collect();
+        let mut terminal = Terminal::new(TestBackend::new(40, 14))?;
+        terminal.draw(|frame| {
+            ui::draw(frame, &mut app);
+        })?;
+        assert_eq!(app.view.body.lines, 3);
+        assert_eq!(app.view.search.visible_count(), 1);
+
+        app.handle_key(KeyCode::Char('/').into(), now);
+        app.handle_event(Event::Paste("後半".to_owned()));
+        app.handle_key(KeyCode::Enter.into(), now);
+        app.handle_key(KeyCode::Enter.into(), now);
+        assert_eq!(app.view.search.count(), 0);
+        assert!(!app.loading());
+
+        app.handle_key(KeyCode::Char('h').into(), now);
+        app.handle_key(KeyCode::Char('G').into(), now);
+        terminal.draw(|frame| {
+            ui::draw(frame, &mut app);
+        })?;
+        let Screen::Playing(game) = &app.screen else {
+            panic!("スクロール中も同じ記事を表示すること");
+        };
+        assert_eq!(app.view.search.visible_count(), 2);
+        assert_eq!(
+            app.view.search.link_at(&game.current.links, 0),
+            Some("後半")
+        );
         assert_eq!(app.view.links.selected(), Some(0));
+        assert_eq!(game.turns(), 0);
         Ok(())
     }
 
@@ -791,9 +984,9 @@ mod tests {
         let Screen::Result(result) = &app.screen else {
             panic!("目標記事でクリアになること");
         };
-        assert!(result.cleared);
-        assert_eq!(result.route, ["東京", "途中の記事", "東京都"]);
-        assert_eq!(result.elapsed, Duration::from_secs(4));
+        assert!(result.score.cleared);
+        assert_eq!(result.score.route, ["東京", "途中の記事", "東京都"]);
+        assert_eq!(result.score.elapsed, Duration::from_secs(4));
         Ok(())
     }
 
@@ -835,9 +1028,9 @@ mod tests {
         let Screen::Result(result) = &app.screen else {
             panic!("中断を確定したらリザルトが表示されること");
         };
-        assert!(!result.cleared);
-        assert_eq!(result.route, ["東京"]);
-        assert_eq!(result.elapsed, Duration::from_secs(2));
+        assert!(!result.score.cleared);
+        assert_eq!(result.score.route, ["東京"]);
+        assert_eq!(result.score.elapsed, Duration::from_secs(2));
         Ok(())
     }
 }
