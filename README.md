@@ -79,6 +79,20 @@ work_mode = "F12"
 
 記事キャッシュはLinuxでは `${XDG_CACHE_HOME:-$HOME/.cache}/wiki-race-tui/` の下に言語別に保存されます。`WIKI_RACE_CACHE_DIR` で保存先を変更できます。`enabled = false` または `ttl_seconds = 0` で無効になります。
 
+## 利用するAPI
+
+記事本文・内部リンク・ランダムゲームの候補は、設定した言語版Wikipediaの [MediaWiki Action API](https://www.mediawiki.org/wiki/API:Main_page)（`/w/api.php`）から取得します。APIキーやWikipediaアカウントは不要です。
+
+このアプリはWikipediaおよびWikimedia Foundationの非公式プロジェクトです。アプリに関する連絡は [GitHub Issues](https://github.com/Miseryy/wiki-race-tui/issues) へお願いします。
+
+## ライセンス
+
+このアプリのソースコードは [MIT License](LICENSE) で公開しています。Wikipediaの記事本文には、以下に記載する別のライセンスが適用されます。
+
 ## 記事の出典
 
 記事のテキストは各言語版Wikipediaの執筆者によるもので、[CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/) で利用できます（追加条件が適用される場合があります）。表示中の記事の版を確認するには `s` を押してください。
+
+## 開発について
+
+本プロジェクトの実装には、AIコーディング支援を使用しています。アプリの実行時に生成AIは使用しません。

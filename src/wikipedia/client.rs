@@ -88,7 +88,10 @@ impl Wikipedia {
             .user_agent(concat!(
                 env!("CARGO_PKG_NAME"),
                 "/",
-                env!("CARGO_PKG_VERSION")
+                env!("CARGO_PKG_VERSION"),
+                " (",
+                env!("CARGO_PKG_REPOSITORY"),
+                "/issues)"
             ))
             .build()
             .map_err(transport_error)?;
