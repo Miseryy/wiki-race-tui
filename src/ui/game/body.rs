@@ -10,7 +10,7 @@ use ratatui::{
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
-use crate::{app::Scroll, wikipedia::Article};
+use crate::{app::Scroll, ui_config::Theme, wikipedia::Article};
 
 /// ターミナル上で折り返した一行。本文の描画とリンクの検出で同じ断片を使う。
 #[derive(Default)]
@@ -30,17 +30,17 @@ impl Row {
     }
 
     /// リンクの識別子を、端末向けの強調表示に変換する。
-    fn line(&self) -> Line<'_> {
+    fn line(&self, theme: Theme) -> Line<'_> {
         let mut line = Line::from_iter(self.parts.iter().map(|(part, link)| {
             let span = Span::raw(part.as_str());
             if link.is_some() {
-                span.cyan().underlined()
+                span.fg(theme.accent()).underlined()
             } else {
                 span
             }
         }));
         if self.heading {
-            line = line.yellow().bold();
+            line = line.fg(theme.warning()).bold();
         }
         line
     }
@@ -60,6 +60,7 @@ impl BodyLayout {
         area: Rect,
         article: &Article,
         scroll: &mut Scroll,
+        theme: Theme,
     ) -> Vec<usize> {
         if scroll.width != area.width {
             self.wrap(article, usize::from(area.width));
@@ -74,7 +75,12 @@ impl BodyLayout {
         let end = (start + height).min(self.rows.len());
         let visible = &self.rows[start..end];
         frame.render_widget(
-            Paragraph::new(visible.iter().map(Row::line).collect::<Vec<_>>()),
+            Paragraph::new(
+                visible
+                    .iter()
+                    .map(|row| row.line(theme))
+                    .collect::<Vec<_>>(),
+            ),
             area,
         );
 

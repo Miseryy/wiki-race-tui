@@ -10,7 +10,7 @@ use serde::{Serialize, de::DeserializeOwned};
 
 use crate::game::Score;
 
-/// JSONの一時ファイル名を同一プロセス内でも一意にする。
+/// 保存時の一時ファイル名を同一プロセス内でも一意にする。
 static NEXT_TEMPORARY: AtomicUsize = AtomicUsize::new(0);
 
 /// 環境変数でファイルまたはディレクトリを上書きできる。
@@ -33,6 +33,17 @@ pub fn read_json<T: DeserializeOwned>(path: &Path) -> io::Result<Option<T>> {
 
 /// 保存先と同じディレクトリに書いてから置き換え、途中までのJSONを公開しない。
 pub fn write_json(path: &Path, value: &impl Serialize) -> io::Result<()> {
+    write_atomic(path, |file| {
+        serde_json::to_writer(&mut *file, value)?;
+        file.write_all(b"\n")
+    })
+}
+
+/// ファイルの書き込みが完了するまで、以前の内容を保持する。
+pub fn write_atomic(
+    path: &Path,
+    write: impl FnOnce(&mut File) -> io::Result<()>,
+) -> io::Result<()> {
     let parent = parent_directory(path);
     fs::create_dir_all(parent)?;
     let (temporary, mut file) = loop {
@@ -45,8 +56,10 @@ pub fn write_json(path: &Path, value: &impl Serialize) -> io::Result<()> {
         }
     };
     let written = (|| {
-        serde_json::to_writer(&mut file, value)?;
-        file.write_all(b"\n")?;
+        if let Ok(metadata) = fs::metadata(path) {
+            file.set_permissions(metadata.permissions())?;
+        }
+        write(&mut file)?;
         file.sync_all()
     })();
     drop(file);
@@ -63,6 +76,21 @@ pub fn write_json(path: &Path, value: &impl Serialize) -> io::Result<()> {
         });
     }
     result
+}
+
+/// 読み取りから書き込みまで、アプリ間で同じファイルの更新を直列化する。
+pub fn lock_file(path: &Path) -> io::Result<File> {
+    fs::create_dir_all(parent_directory(path))?;
+    let mut lock_path = path.as_os_str().to_owned();
+    lock_path.push(".lock");
+    let lock = File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(lock_path)?;
+    lock.lock()?;
+    Ok(lock)
 }
 
 /// 相対ファイル名だけが指定された場合はカレントディレクトリを使う。
@@ -95,16 +123,7 @@ impl History {
     /// 別プロセスと読み取り・追記・置き換えが競合しても既存の結果を失わない。
     pub fn append(&self, score: &Score) -> io::Result<()> {
         let path = self.path()?;
-        fs::create_dir_all(parent_directory(path))?;
-        let mut lock_path = path.as_os_str().to_owned();
-        lock_path.push(".lock");
-        let lock = File::options()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(lock_path)?;
-        lock.lock()?;
+        let _lock = lock_file(path)?;
         let mut scores: Vec<Score> = self.read()?;
         scores.push(score.clone());
         write_json(path, &scores)

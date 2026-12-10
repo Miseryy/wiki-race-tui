@@ -44,16 +44,6 @@ pub enum GameMode {
     Random,
 }
 
-impl GameMode {
-    /// 記録されたモードの日本語表示。
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Custom => "カスタム",
-            Self::Random => "ランダム",
-        }
-    }
-}
-
 /// クリア・中断時に確定する、履歴へ保存可能なプレイ成績。
 #[derive(Clone, Deserialize, Serialize)]
 pub struct Score {

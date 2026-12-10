@@ -6,7 +6,11 @@ use ratatui::{
     widgets::{Block, Paragraph, Wrap},
 };
 
-use crate::{app::Scroll, game::Score};
+use crate::{
+    app::Scroll,
+    game::{GameMode, Score},
+    ui_config::{Action, UiConfig},
+};
 
 /// 確定した成績と、開始記事からの全経路をスクロール可能な画面で表示する。
 pub fn draw(
@@ -14,9 +18,11 @@ pub fn draw(
     area: Rect,
     score: &Score,
     scroll: &mut Scroll,
+    ui: &UiConfig,
     loading: bool,
     error: Option<&str>,
 ) {
+    let lang = ui.language;
     let [summary, route, footer] = Layout::vertical([
         Constraint::Length(5),
         Constraint::Min(0),
@@ -25,14 +31,14 @@ pub fn draw(
     .areas(area);
     frame.render_widget(
         Paragraph::new(vec![
-            summary_line(score),
-            Line::from(format!("開始: {}", score.start)),
-            Line::from(format!("目標: {}", score.goal)),
+            summary_line(score, ui),
+            Line::from(format!("{}: {}", lang.text("開始", "Start"), score.start)),
+            Line::from(format!("{}: {}", lang.text("目標", "Goal"), score.goal)),
         ])
-        .block(Block::bordered().title("リザルト")),
+        .block(Block::bordered().title(lang.text("リザルト", "Result"))),
         summary,
     );
-    let block = Block::bordered().title("移動経路");
+    let block = Block::bordered().title(lang.text("移動経路", "Route"));
     let inner = block.inner(route);
     frame.render_widget(block, route);
     let lines: Vec<_> = score
@@ -50,37 +56,70 @@ pub fn draw(
     super::draw_footer(
         frame,
         footer,
-        "r: リトライ  Enter: メニュー  j/k: スクロール  s: 出典",
-        loading.then_some("開始記事を取得中… Escでキャンセル"),
+        &format!(
+            "{}: {}  {}: {}  {}",
+            ui.key(Action::Retry),
+            Action::Retry.label(lang),
+            ui.key(Action::Source),
+            lang.text("出典", "Source"),
+            lang.text("Esc: メニュー", "Esc: Menu")
+        ),
+        loading.then_some(lang.text(
+            "開始記事を取得中… Escでキャンセル",
+            "Loading start article… Esc to cancel",
+        )),
         error,
+        ui.theme,
     );
 }
 
 /// 保存済みの成績を新しいものから表示し、各プレイの経路も閲覧できるようにする。
-pub fn draw_history(frame: &mut Frame<'_>, area: Rect, scores: &[Score], scroll: &mut Scroll) {
+pub fn draw_history(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    scores: &[Score],
+    scroll: &mut Scroll,
+    ui: &UiConfig,
+) {
+    let lang = ui.language;
     let [content, footer] =
         Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(area);
-    let block = Block::bordered().title(format!("プレイ履歴（{}件）", scores.len()));
+    let block = Block::bordered().title(format!(
+        "{} ({})",
+        lang.text("プレイ履歴", "History"),
+        scores.len()
+    ));
     let inner = block.inner(content);
     frame.render_widget(block, content);
     let mut lines = Vec::new();
     for score in scores.iter().rev() {
+        let mode = match score.mode {
+            GameMode::Custom => lang.text("カスタム", "Custom"),
+            GameMode::Random => lang.text("ランダム", "Random"),
+        };
         lines.push(Line::from(format!(
-            "{}　{}（{}版）",
-            score.played_at,
-            score.mode.label(),
-            score.language
+            "{}  {mode} ({})",
+            score.played_at, score.language
         )));
-        lines.push(summary_line(score));
+        lines.push(summary_line(score, ui));
         lines.push(Line::from(format!(
-            "開始: {}　目標: {}",
-            score.start, score.goal
+            "{}: {}  {}: {}",
+            lang.text("開始", "Start"),
+            score.start,
+            lang.text("目標", "Goal"),
+            score.goal,
         )));
-        lines.push(Line::from(format!("経路: {}", score.route.join(" → "))));
+        lines.push(Line::from(format!(
+            "{}: {}",
+            lang.text("経路", "Route"),
+            score.route.join(" → ")
+        )));
         lines.push(Line::default());
     }
     if lines.is_empty() {
-        lines.push(Line::from("保存されたプレイ履歴はありません"));
+        lines.push(Line::from(
+            lang.text("保存されたプレイ履歴はありません", "No saved games"),
+        ));
     }
     super::draw_scrolled(
         frame,
@@ -89,21 +128,27 @@ pub fn draw_history(frame: &mut Frame<'_>, area: Rect, scores: &[Score], scroll:
         scroll,
     );
     frame.render_widget(
-        Paragraph::new("Esc: メニュー  j/k: スクロール").dim(),
+        Paragraph::new(lang.text("Esc: メニュー  ↑↓: スクロール", "Esc: Menu  ↑↓: Scroll")).dim(),
         footer,
     );
 }
 
 /// リザルトと履歴でクリア状態・ターン数・経過時間を同じ形式で示す。
-fn summary_line(score: &Score) -> Line<'static> {
+fn summary_line(score: &Score, ui: &UiConfig) -> Line<'static> {
+    let lang = ui.language;
     let outcome = if score.cleared {
-        "クリア！".green()
+        lang.text("クリア！", "Cleared!").fg(ui.theme.success())
     } else {
-        "中断".yellow()
+        lang.text("中断", "Aborted").fg(ui.theme.warning())
     };
     let elapsed = super::game::format_elapsed(score.elapsed);
     Line::from(vec![
         outcome.bold(),
-        format!("  {}ターン  {elapsed}", score.turns).into(),
+        format!(
+            "  {}: {}  {elapsed}",
+            lang.text("ターン", "Turns"),
+            score.turns
+        )
+        .into(),
     ])
 }

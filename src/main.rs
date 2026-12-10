@@ -3,6 +3,7 @@ mod config;
 mod game;
 mod storage;
 mod ui;
+mod ui_config;
 mod wikipedia;
 
 use std::{
@@ -26,7 +27,7 @@ async fn main() -> ExitCode {
     match run().await {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("ウィキレース: {error}");
+            eprintln!("wiki-race-tui: {error}");
             ExitCode::FAILURE
         }
     }
@@ -34,20 +35,33 @@ async fn main() -> ExitCode {
 
 /// アプリを起動する。イベントループがエラーで終わっても端末を復元する。
 async fn run() -> Result<(), Box<dyn Error>> {
-    let config = Config::load()?;
+    let config_path = Config::path();
+    let config = Config::load(config_path.as_deref())?;
+    let lang = config.ui.language;
     if !stdin().is_terminal() || !stdout().is_terminal() {
-        return Err("端末から起動してください".into());
+        return Err(lang
+            .text(
+                "端末から起動してください",
+                "Run this program in a terminal.",
+            )
+            .into());
     }
     let language = config.wikipedia.language;
     let timeout = config.http.timeout_seconds;
-    let wiki = Wikipedia::new(&language, Duration::from_secs(u64::from(timeout)))?
+    let wiki = Wikipedia::new(&language, Duration::from_secs(u64::from(timeout)))
+        .map_err(|error| error.message(lang))?
         .with_cache(config.cache.open(&language));
-    let mut app = App::new(wiki, language, timeout, History::open());
+    let mut app =
+        App::new(wiki, language, timeout, History::open()).with_ui(config.ui, config_path);
 
     let original_hook = panic::take_hook();
     panic::set_hook(Box::new(move |info| {
         if let Err(error) = execute!(stdout(), DisableBracketedPaste) {
-            eprintln!("貼り付けモードの復元に失敗しました: {error}");
+            let message = lang.text(
+                "貼り付けモードの復元に失敗しました",
+                "Could not restore paste mode",
+            );
+            eprintln!("{message}: {error}");
         }
         original_hook(info);
     }));

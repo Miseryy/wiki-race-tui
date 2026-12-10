@@ -53,6 +53,31 @@ pub enum WikipediaError {
     RandomSelection,
 }
 
+impl WikipediaError {
+    /// TUIの表示言語に合わせ、APIや通信ライブラリの詳細は元のまま伝える。
+    pub fn message(&self, lang: crate::ui_config::Language) -> String {
+        if lang == crate::ui_config::Language::Ja {
+            return self.to_string();
+        }
+        match self {
+            Self::Timeout => "The request timed out.".into(),
+            Self::Network(error) => format!("Could not reach Wikipedia: {error}"),
+            Self::RateLimited(seconds) => {
+                format!("Wikipedia rate limit reached. Try again in {seconds}s.")
+            }
+            Self::Http(status) => format!("Wikipedia returned HTTP {status}."),
+            Self::Api(code) => format!("MediaWiki API error ({code})."),
+            Self::InvalidResponse => "Could not read the response from Wikipedia.".into(),
+            Self::NoArticle(title) => {
+                format!("Article “{title}” was not found in Wikipedia's main namespace.")
+            }
+            Self::RandomSelection => {
+                "Could not pick two suitable random articles. Try again.".into()
+            }
+        }
+    }
+}
+
 impl Wikipedia {
     /// 検証済みの言語コードとリクエストごとのタイムアウトからクライアントを作る。
     pub fn new(language: &str, timeout: Duration) -> Result<Self, WikipediaError> {
@@ -95,8 +120,7 @@ impl Wikipedia {
         *self
             .cache_warning
             .lock()
-            .unwrap_or_else(PoisonError::into_inner) =
-            Some(format!("記事キャッシュを利用できません: {error}"));
+            .unwrap_or_else(PoisonError::into_inner) = Some(error.to_string());
     }
 
     /// 記事長とページ属性を見て、異なる標準名前空間の記事を2件選ぶ。
